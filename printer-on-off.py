@@ -36,7 +36,7 @@ STATUS_CACHE_TTL = int(os.getenv("TAPO_P115_CACHE_TTL", "30"))
 _device = None
 _device_last_attempt = 0.0
 _status_cache = {"value": None, "time": 0.0}
-BACKOFF_SECONDS = 60
+BACKOFF_SECONDS = 15
 
 
 def _is_session_expired(e: Exception) -> bool:
@@ -45,7 +45,7 @@ def _is_session_expired(e: Exception) -> bool:
 
 
 def _invalidate_device():
-    global _device
+    global _device, _device_last_attempt
     _device = None
     _device_last_attempt = 0.0
 
@@ -86,55 +86,65 @@ async def disconnect_device():
         _device = None
 
 
+RETRY_ATTEMPTS = 2
+
+
+async def _with_retry(action, etiqueta):
+    """Ejecuta una accion sobre la P115 reintentando con sesion nueva si caduco."""
+    error = None
+    for intento in range(1, RETRY_ATTEMPTS + 1):
+        dev = await ensure_device()
+        if not dev:
+            error = RuntimeError("sin conexion con la P115")
+            continue
+        try:
+            return await action(dev)
+        except Exception as e:
+            error = e
+            if _is_session_expired(e):
+                logger.warning(
+                    f"Sesion caducada ({etiqueta}), reconectando "
+                    f"[intento {intento}/{RETRY_ATTEMPTS}]"
+                )
+                _invalidate_device()
+                continue
+            raise
+    raise error
+
+
 async def handle_on(request):
     global _status_cache
-    dev = await ensure_device()
-    if not dev:
-        return web.json_response({"status": "error"}, status=500)
     try:
-        await dev.on()
+        await _with_retry(lambda dev: dev.on(), "encender")
         _status_cache = {"value": True, "time": time.time()}
         logger.info("Impresora encendida")
         return web.json_response({"status": True})
     except Exception as e:
-        if _is_session_expired(e):
-            _invalidate_device()
         logger.error(f"Error al encender: {e}")
         return web.json_response({"status": "error"}, status=500)
 
 
 async def handle_off(request):
     global _status_cache
-    dev = await ensure_device()
-    if not dev:
-        return web.json_response({"status": "error"}, status=500)
     try:
-        await dev.off()
+        await _with_retry(lambda dev: dev.off(), "apagar")
         _status_cache = {"value": False, "time": time.time()}
         logger.info("Impresora apagada")
         return web.json_response({"status": False})
     except Exception as e:
-        if _is_session_expired(e):
-            _invalidate_device()
         logger.error(f"Error al apagar: {e}")
         return web.json_response({"status": "error"}, status=500)
 
 
 async def handle_status(request):
     global _status_cache
-    dev = await ensure_device()
-    if not dev:
-        return web.json_response({"status": "error"}, status=500)
     if time.time() - _status_cache["time"] < STATUS_CACHE_TTL:
         return web.json_response({"status": _status_cache["value"]})
     try:
-        info = await dev.get_device_info_json()
-        is_on = bool(info.get("device_on", False))
-        _status_cache = {"value": is_on, "time": time.time()}
+        info = await _with_retry(lambda dev: dev.get_device_info_json(), "estado")
+        _status_cache = {"value": bool(info.get("device_on", False)), "time": time.time()}
         return web.json_response({"status": _status_cache["value"]})
     except Exception as e:
-        if _is_session_expired(e):
-            _invalidate_device()
         logger.error(f"Error de estado: {e}")
         return web.json_response({"status": "error"}, status=500)
 
